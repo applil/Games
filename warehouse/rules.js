@@ -659,7 +659,251 @@ const ants = {
 const RULES={plain, water, holes, slide, marks, roll, duo, ants};
 RULES.numbered=marks;      // 前の名前。古いパックの rule 名でも引けるように
 
-if(typeof module!=='undefined' && module.exports) module.exports={RULES, parseBoard};
-root.WarehouseRules={RULES, parseBoard};
+/* ================= 速く解くための見積もりと詰み判定 =================
+ *
+ * いままでルール違いは素の幅優先で解いていた。正しいが、広い盤だと1面に
+ * 十数秒かかる(蟻の床70マスで26秒)。本編の tools/astar.js と同じ考え方で、
+ *
+ *   ・あと何手は必ず要るか(下限)を見積もって、見込みの薄い局面を後回しにする(A*)
+ *   ・二度と解けない局面(詰み)を見つけたら、その先を探さない
+ *
+ * の2つを足す。答え(最短手数・解けるか)は変わらない。そのための約束は2つ:
+ *
+ *   1. 下限は本当の手数を超えてはいけない。超えると最短を見逃す
+ *   2. 1手で下限が2以上減ってはいけない(1手ぶんしか近づけない)。
+ *      これが崩れると、先に見つけた道が最短でなくなることがある
+ *
+ * 詰みは「見逃してもよいが、生きている局面を殺してはいけない」。
+ * ルールごとに、確実に言えることだけを使う。
+ *
+ * ルールごとの下限:
+ *   ふつう・水・春  … 荷物と置き場の割り当てで、押し距離の合計を最小にしたもの
+ *                    (水は荷物が水に入れないことを距離に入れる)
+ *   印あわせ        … 同じ。ただし印つきは自分の印の置き場にしか割り当てない
+ *   ころがし        … 同じ。ただし各荷物の押し回数は「向きが戻る回数」(4で割った余りが合う数)に切り上げる
+ *   リス            … 残っている荷物と、空いている穴の割り当て
+ *   冬(滑る)        … 置き場に無い荷物の数(1回の押しで何マスでも進むので、距離は使えない)
+ *   蟻              … 0(同僚がただで押してくれるので、押し距離は下限にならない)。詰みの判定だけ使う
+ *
+ * 詰み(どのルールでも、押すには荷物の後ろに立つ必要があることから言えるもの):
+ *   ・壁の角(2方向が壁で置き場でないマス)にある荷物は二度と動かない
+ *   ・2x2 が壁か荷物で埋まっていると、中の荷物はどれも二度と動かない
+ *   ・どの置き場へも運べないマスにある荷物(冬は滑るので使わない)
+ */
+const BIG=0x3fffffff;
+
+// その置き場へ、各マスから押して運ぶのに要る最小の押し回数(ほかの荷物は無視)。
+// ban のマスには荷物が入れない(水)。押す側が立つマスは壁でなければよい
+function goalDist(grid, w, goal, ban){
+  const d=new Int32Array(grid.length).fill(-1);
+  d[goal]=0;
+  const q=[goal];
+  for(let i=0;i<q.length;i++){
+    const c=q[i];
+    for(const dd of [1,-1,w,-w]){
+      const from=c-dd;                       // 荷物が前にいたマス
+      if(from<0||from>=grid.length||grid[from]||d[from]>=0) continue;
+      if(ban&&ban[from]) continue;
+      const stand=from-dd;                   // 押す側が立つマス
+      if(stand<0||stand>=grid.length||grid[stand]) continue;
+      d[from]=d[c]+1; q.push(from);
+    }
+  }
+  return d;
+}
+
+// 荷物 i を置き場 j に運ぶ費用 cost(i,j)(-1 は運べない)の割り当てで、合計の最小。
+// 荷物と置き場は同じ数のときだけ使う。どう割り当てても運べなければ -1
+function assignMin(n, cost){
+  if(n===0) return 0;
+  // 荷物が多いと割り当ての数え上げ(2^n)が重すぎる(編集モードで荷物を大量に置いたとき)。
+  // そのときは荷物ごとに一番近い置き場の和で代える。割り当てより小さいので下限のまま
+  if(n>10){
+    let s=0;
+    for(let i=0;i<n;i++){
+      let best=-1;
+      for(let j=0;j<n;j++){ const v=cost(i,j); if(v>=0 && (best<0||v<best)) best=v; }
+      if(best<0) return -1;
+      s+=best;
+    }
+    return s;
+  }
+  const full=(1<<n)-1;
+  const dp=new Int32Array(full+1).fill(BIG);
+  dp[0]=0;
+  for(let m=0;m<full;m++){
+    const cur=dp[m];
+    if(cur>=BIG) continue;
+    let i=0, mm=m; while(mm){ i+=mm&1; mm>>=1; }
+    for(let j=0;j<n;j++){
+      if(m&(1<<j)) continue;
+      const v=cost(i,j);
+      if(v<0) continue;
+      const nm=m|(1<<j);
+      if(cur+v<dp[nm]) dp[nm]=cur+v;
+    }
+  }
+  return dp[full]>=BIG ? -1 : dp[full];
+}
+
+// 角と 2x2 の詰み。ok(b) は「その荷物はもう動かさなくてよい」
+function makeDead(p, okDefault){
+  const {grid,w}=p;
+  const goalSet=new Set(p.goals);
+  const corner=new Uint8Array(grid.length);
+  for(let i=0;i<grid.length;i++){
+    if(grid[i]||goalSet.has(i)) continue;
+    const up=grid[i-w], dn=grid[i+w], lf=grid[i-1], rt=grid[i+1];
+    if((up||dn)&&(lf||rt)) corner[i]=1;
+  }
+  return (boxes, ok)=>{
+    ok=ok||okDefault;
+    const set=new Set(boxes);
+    const f=x=>grid[x]||set.has(x);
+    for(const b of boxes){
+      if(corner[b]) return true;
+      for(const [a,c,d] of [[-1,-w,-w-1],[1,-w,-w+1],[-1,w,w-1],[1,w,w+1]]){
+        if(f(b+a)&&f(b+c)&&f(b+d)){
+          if([b,b+a,b+c,b+d].some(x=>set.has(x)&&!ok(x))) return true;
+        }
+      }
+    }
+    return false;
+  };
+}
+
+/* ルールごとの下限。bound(st) は下限、詰みなら -1 */
+function makeBound(rule, p){
+  const {grid,w}=p;
+  const goalSet=new Set(p.goals);
+  const name=rule.name;
+  if(name==='slide'){
+    const dead=makeDead(p, b=>goalSet.has(b));
+    return st=>{
+      if(dead(st.boxes)) return -1;
+      let n=0; for(const b of st.boxes) if(!goalSet.has(b)) n++;
+      return n;
+    };
+  }
+  if(name==='marks'){
+    const own=new Map();                         // 印つきの荷物 → 自分の置き場
+    const openSet=new Set(p.open);
+    const gdSlot=p.slot.map(g=>goalDist(grid,w,g));
+    const gdOpen=p.open.map(g=>goalDist(grid,w,g));
+    const dead=makeDead(p);
+    return st=>{
+      own.clear(); st.num.forEach((b,k)=>own.set(b,p.slot[k]));
+      const okb=b=>own.has(b) ? own.get(b)===b : openSet.has(b);
+      if(dead(st.num.concat(st.free), okb)) return -1;
+      let h=0;
+      for(let k=0;k<st.num.length;k++){
+        const v=gdSlot[k][st.num[k]];
+        if(v<0) return -1;
+        h+=v;
+      }
+      if(st.free.length!==p.open.length) return h;
+      const a=assignMin(st.free.length, (i,j)=>gdOpen[j][st.free[i]]);
+      return a<0 ? -1 : h+a;
+    };
+  }
+  if(name==='holes'){
+    const gd=p.goals.map(g=>goalDist(grid,w,g));   // 穴は床として数える(実際より緩いので下限のまま)
+    const dead=makeDead(p, b=>goalSet.has(b));
+    return st=>{
+      if(dead(st.boxes)) return -1;
+      const filled=new Set(st.filled);
+      const open=[]; p.goals.forEach((g,j)=>{ if(!filled.has(g)) open.push(j); });
+      if(open.length!==st.boxes.length) return 0;
+      return assignMin(open.length, (i,j)=>gd[open[j]][st.boxes[i]]);
+    };
+  }
+  const ban = name==='water' ? p.water : null;
+  const gd=p.goals.map(g=>goalDist(grid,w,g,ban));
+  if(name==='roll'){
+    const dead=makeDead(p, b=>goalSet.has(b));
+    return st=>{
+      if(dead(st.boxes)) return -1;
+      if(st.boxes.length!==p.goals.length) return 0;
+      return assignMin(st.boxes.length, (i,j)=>{
+        const v=gd[j][st.boxes[i]];
+        if(v<0) return -1;
+        const need=(4-st.rot[i])%4;              // あと何回押せば向きが戻るか(4で割った余り)
+        return v+(((need-v)%4)+4)%4;
+      });
+    };
+  }
+  const dead=makeDead(p, b=>goalSet.has(b));
+  const free = name==='ants';                     // 蟻は同僚が押すので距離は下限にならない
+  return st=>{
+    if(dead(st.boxes)) return -1;
+    if(st.boxes.length!==p.goals.length) return 0;
+    const a=assignMin(st.boxes.length, (i,j)=>gd[j][st.boxes[i]]);
+    if(a<0) return -1;
+    return free ? 0 : a;
+  };
+}
+
+/* そのルールのまま、最短の押し手数を求める(A*)。
+ *   返り値 {d, states}  … 解ける。d が最短手数
+ *          null         … 解けない
+ *          undefined    … 局面が cap を超えたので諦めた
+ *   opt.maxD を渡すと、それより多い手数が要ると分かった時点で null を返す(生成で範囲外を早く捨てる)
+ * 答えは素の幅優先と同じ(tools/check-solver.js で全面と乱数の盤を突き合わせてある) */
+function solve(rule, p, opt){
+  opt=opt||{};
+  const cap=opt.cap||3000000;
+  const maxD=opt.maxD===undefined ? Infinity : opt.maxD;
+  const bound=makeBound(rule, p);
+  const s0=rule.start(p);
+  const h0=bound(s0);
+  if(h0<0) return null;
+  const seen=new Map([[rule.key(s0),0]]);
+  const buckets=[[{st:s0,g:0}]];
+  const base=h0;                                   // 棚の番号は f-h0(配列を短くするため)
+  for(let f=0; f<buckets.length; f++){
+    const bucket=buckets[f];
+    if(!bucket) continue;
+    if(f+base>maxD) return null;                   // 下限がもう maxD を超えた
+    while(bucket.length){
+      const {st,g}=bucket.pop();
+      if(seen.get(rule.key(st))<g) continue;       // もっと少ない手数で来られた
+      if(rule.solved(p,st)) return {d:g, states:seen.size};
+      if(seen.size>cap) return undefined;
+      for(const m of rule.moves(p,st)){
+        const h=bound(m.st);
+        if(h<0) continue;                          // 詰み
+        const k=rule.key(m.st), ng=g+1;
+        const old=seen.get(k);
+        if(old!==undefined && old<=ng) continue;
+        seen.set(k,ng);
+        const fi=ng+h-base;
+        (buckets[fi]||(buckets[fi]=[])).push({st:m.st,g:ng});
+      }
+    }
+  }
+  return null;
+}
+
+/* 見積もりも詰み判定も使わない、素の幅優先。確かめ用(solve と答えが同じかを見る) */
+function solveBFS(rule, p, opt){
+  const cap=(opt&&opt.cap)||3000000;
+  let layer=[rule.start(p)];
+  const seen=new Set([rule.key(layer[0])]);
+  for(let d=0;;d++){
+    if(layer.some(s=>rule.solved(p,s))) return {d, states:seen.size};
+    if(seen.size>cap) return undefined;
+    const next=[];
+    for(const st of layer) for(const m of rule.moves(p,st)){
+      const k=rule.key(m.st);
+      if(seen.has(k)) continue;
+      seen.add(k); next.push(m.st);
+    }
+    if(!next.length) return null;
+    layer=next;
+  }
+}
+
+if(typeof module!=='undefined' && module.exports) module.exports={RULES, parseBoard, solve, solveBFS};
+root.WarehouseRules={RULES, parseBoard, solve, solveBFS};
 
 })(typeof globalThis!=='undefined' ? globalThis : this);

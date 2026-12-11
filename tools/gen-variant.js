@@ -20,7 +20,7 @@
  */
 const fs=require('fs');
 const path=require('path');
-const {RULES}=require(path.join(__dirname,'..','warehouse','rules.js'));
+const {RULES, solve:solveRule}=require(path.join(__dirname,'..','warehouse','rules.js'));
 const X=require(path.join(__dirname,'xsb.js'));
 
 const RULE=process.argv[2]||'water';
@@ -51,27 +51,14 @@ function mulberry32(a){ return function(){
 const rng=mulberry32(SEED*2654435761);
 const pick=a=>a[Math.floor(rng()*a.length)];
 
-/* ---- 幅優先で最短手数を出す。上限を超えたら諦める ---- */
+/* ---- 最短手数を出す。上限を超えたら諦める ----
+   rules.js の solve(見積もりと詰み判定つき)を使う。答えは幅優先と同じ */
 function solve(board, cap){
   const p=rule.parse(board);
   if(!p.boxes.length || p.boxes.length!==p.goals.length || p.player<0) return null;
   if(RULE==='duo' && (!p.players || p.players.length!==BEES)) return null;
   if(RULE==='ants' && (!p.ants || !p.ants.length)) return null;
-  let layer=[rule.start(p)];
-  const seen=new Set([rule.key(layer[0])]);
-  for(let d=0; d<=MAX_PUSH+2; d++){
-    if(layer.some(s=>rule.solved(p,s))) return {d, states:seen.size};
-    if(seen.size>cap) return null;
-    const next=[];
-    for(const st of layer) for(const m of rule.moves(p,st)){
-      const k=rule.key(m.st);
-      if(seen.has(k)) continue;
-      seen.add(k); next.push(m.st);
-    }
-    if(!next.length) return null;
-    layer=next;
-  }
-  return null;
+  return solveRule(rule, p, {cap, maxD:MAX_PUSH+2}) || null;
 }
 /* ---- 最短手順の押し手(重なりを見るため) ---- */
 function pushSet(board){
@@ -101,20 +88,9 @@ function pushSet(board){
 function mattersVsPlain(board, d){
   const p=RULES.plain.parse(board);
   if(!p.boxes.length) return false;
-  let layer=[RULES.plain.start(p)];
-  const seen=new Set([RULES.plain.key(layer[0])]);
-  for(let k=0; k<=d; k++){
-    if(layer.some(s=>RULES.plain.solved(p,s))) return k!==d;   // 同じ手数なら飾り
-    const next=[];
-    for(const st of layer) for(const m of RULES.plain.moves(p,st)){
-      const key=RULES.plain.key(m.st);
-      if(seen.has(key)) continue;
-      seen.add(key); next.push(m.st);
-    }
-    if(!next.length) return true;                               // ふつうでは解けない
-    layer=next;
-  }
-  return true;                                                  // ふつうのほうが長い
+  const r=solveRule(RULES.plain, p, {maxD:d});
+  if(!r) return true;                 // ふつうでは解けない、または d 手より長い
+  return r.d!==d;                     // 同じ手数なら飾り
 }
 const overlap=(A,B)=>{
   if(!A||!B) return 0;

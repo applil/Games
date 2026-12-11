@@ -18,7 +18,7 @@
  */
 const fs=require('fs');
 const path=require('path');
-const {RULES}=require(path.join(__dirname,'..','warehouse','rules.js'));
+const {RULES, solve}=require(path.join(__dirname,'..','warehouse','rules.js'));
 
 const NAME=process.argv[2];
 if(!NAME){ console.error('使い方: node tools/build-pack.js <名前>'); process.exit(1); }
@@ -37,19 +37,11 @@ function check(b, want){
   const p=rule.parse(b);
   if(p.boxes.length!==p.goals.length) return '荷物と置き場の数が合わない';
   if(p.player<0) return '人がいない';
-  let layer=[rule.start(p)];
-  const seen=new Set([rule.key(layer[0])]);
-  for(let d=0; d<=want+2; d++){
-    if(layer.some(s=>rule.solved(p,s))) return d===want ? null : `記録${want}手 実測${d}手`;
-    const next=[];
-    for(const st of layer) for(const m of rule.moves(p,st)){
-      const k=rule.key(m.st); if(seen.has(k)) continue;
-      seen.add(k); next.push(m.st);
-    }
-    if(!next.length) return '解けない';
-    layer=next;
-  }
-  return `記録${want}手では解けない`;
+  // 見積もりと詰み判定つきの探索(答えは幅優先と同じ。tools/check-solver.js で確かめてある)
+  const r=solve(rule, p, {maxD:want+2});
+  if(r===undefined) return '大きすぎて確かめられない';
+  if(!r) return `記録${want}手では解けない`;
+  return r.d===want ? null : `記録${want}手 実測${r.d}手`;
 }
 
 const tutLv=(tut&&tut.levels)||[];
